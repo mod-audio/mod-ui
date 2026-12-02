@@ -451,7 +451,9 @@ JqueryClass('effectBox', {
                 pedalboard_href: desktop.getPedalboardHref(plugin.uri),
                 discussion_href: plugin.gui.discussionURL,
                 documentation_href: (plugin.gui && plugin.gui.documentation)
-                                  ? '/effect/file/documentation?uri=' + uri + '&v=' + ver
+                                  ? (/^https?:\/\//.test(plugin.gui.documentation)
+                                     ? plugin.gui.documentation
+                                     : '/effect/file/documentation?uri=' + uri + '&v=' + ver)
                                   : '',
                 build_env_uppercase: (plugin.buildEnvironment || "LOCAL").toUpperCase(),
                 show_build_env: plugin.buildEnvironment !== "prod",
