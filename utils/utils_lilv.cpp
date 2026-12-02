@@ -2443,7 +2443,10 @@ const PluginInfo& _get_plugin_info(LilvWorld* const w,
         // discussionURL, optional
         if (LilvNode* const modgui_discussionURL = lilv_world_get(w, modguigui, ns.modgui_discussionURL, nullptr))
         {
-            info.gui.discussionURL = strdup(lilv_node_as_uri(modgui_discussionURL));
+            // accept both <https://...> and "https://..."
+            if (const char* const url = lilv_node_as_string(modgui_discussionURL))
+                if (url[0] != '\0')
+                    info.gui.discussionURL = strdup(url);
             lilv_node_free(modgui_discussionURL);
         }
         if (info.gui.discussionURL == nullptr)
@@ -2452,7 +2455,14 @@ const PluginInfo& _get_plugin_info(LilvWorld* const w,
         // documentation, optional
         if (LilvNode* const modgui_documentation = lilv_world_get(w, modguigui, ns.modgui_documentation, nullptr))
         {
-            info.gui.documentation = lilv_file_abspath(lilv_node_as_string(modgui_documentation));
+            if (const char* const doc = lilv_node_as_string(modgui_documentation))
+            {
+                // online documentation is kept as-is, anything else is a file inside the bundle
+                if (strncmp(doc, "http://", 7) == 0 || strncmp(doc, "https://", 8) == 0)
+                    info.gui.documentation = strdup(doc);
+                else
+                    info.gui.documentation = lilv_file_abspath(doc);
+            }
             lilv_node_free(modgui_documentation);
         }
         if (info.gui.documentation == nullptr)
