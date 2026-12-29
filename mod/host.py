@@ -749,6 +749,10 @@ class Host(object):
                 return
 
         if atype == Addressings.ADDRESSING_TYPE_CC:
+            if actuator is None:
+                if callback is not None:
+                    callback(True)
+                return
             label = normalize_for_hw(data['label'], 15)
             unit  = normalize_for_hw(data['unit'], 15)
 
@@ -834,7 +838,8 @@ class Host(object):
         callback(False)
         return
 
-    def addr_task_unaddressing(self, atype, instance_id, portsymbol, callback, send_hmi=True, hw_ids=None):
+    def addr_task_unaddressing(self, atype, instance_id, portsymbol, callback, send_hmi=True, hw_ids=None,
+                               modified=True):
         if atype == Addressings.ADDRESSING_TYPE_HMI:
             self.pedalboard_modified = True
             if send_hmi:
@@ -844,7 +849,8 @@ class Host(object):
             return
 
         if atype == Addressings.ADDRESSING_TYPE_CC:
-            self.send_modified("cc_unmap %d %s" % (instance_id, portsymbol), callback, datatype='boolean')
+            send = self.send_modified if modified else self.send_notmodified
+            send("cc_unmap %d %s" % (instance_id, portsymbol), callback, datatype='boolean')
             return
 
         if atype == Addressings.ADDRESSING_TYPE_MIDI:
@@ -974,6 +980,7 @@ class Host(object):
 
     def addr_task_act_added(self, metadata):
         self.msg_callback("act_add " + b64encode(json.dumps(metadata).encode("utf-8")).decode("utf-8"))
+        self.addressings.cc_register_mappings(metadata['uri'], self.msg_callback, self.mapper.id_map.get)
 
     def addr_task_act_removed(self, uri):
         for instance_id, pluginData in self.plugins.items():
@@ -2409,11 +2416,20 @@ class Host(object):
         current_addressing['value'] = value
 
         if actuator_type == Addressings.ADDRESSING_TYPE_CC:
+            actuator = self.addressings.cc_get_hw_id(actuator_uri)
+            if actuator is None:
+                if callback is not None:
+                    callback(True)
+                return
             if current_addressing['cctype'] & CC_MODE_OPTIONS:
                 def readdress(_):
-                    self.addr_task_addressing(Addressings.ADDRESSING_TYPE_CC,
-                                              self.addressings.cc_metadata[actuator_uri]['hw_id'],
-                                              current_addressing, callback)
+                    if (self.addressings.cc_get_hw_id(actuator_uri) is not actuator
+                            or self.plugins.get(instance_id) is not plugin_data
+                            or plugin_data['addressings'].get(portsymbol) is not current_addressing):
+                        if callback is not None:
+                            callback(True)
+                        return
+                    self.addr_task_addressing(Addressings.ADDRESSING_TYPE_CC, actuator, current_addressing, callback)
                 self.send_modified("cc_unmap %d %s" % (instance_id, portsymbol), readdress)
             else:
                 self.send_modified("cc_value_set %d %s %f" % (instance_id, portsymbol, current_addressing['value']),
@@ -5336,7 +5352,8 @@ _:b%i
                 if self.addressings.addressing_pages:
                     send_hmi_available_pages = self.check_available_pages(old_page)
 
-            else:
+            elif (old_actuator_type != Addressings.ADDRESSING_TYPE_CC
+                  or self.addressings.cc_get_hw_id(old_actuator_uri) is not None):
                 try:
                     yield gen.Task(self.addr_task_unaddressing, old_actuator_type,
                                                                 old_addressing['instance_id'],

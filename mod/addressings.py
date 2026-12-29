@@ -169,7 +169,7 @@ class Addressings(object):
     # clear all addressings, leaving metadata intact
     def clear(self):
         self.hmi_addressings  = dict((key, {'addrs': [], 'idx': -1}) for key in self.hmi_addressings.keys())
-        self.cc_addressings   = dict((key, []) for key in self.cc_addressings.keys())
+        self.cc_addressings   = dict((key, []) for key in self.cc_metadata.keys())
         self.cv_addressings   = dict((key, []) for key in self.cv_addressings.keys() if self.is_hw_cv_port(key))
         self.virtual_addressings   = dict((key, []) for key in self.virtual_addressings.keys())
         self.midi_addressings = {}
@@ -315,24 +315,25 @@ class Addressings(object):
         data = safe_json_load(datafile, dict)
 
         # Basic setup
-        cc_initialized = self.cchain.initialized
-        has_cc_addrs   = False
-        retry_cc_addrs = False
+        # A descriptor can arrive while we yield to HMI. Only send the
+        # mappings here for actuators that are still on the same connection.
+        cc_at_start = self.cc_metadata.copy()
         used_actuators = []
         hmi_widgets    = []
-
-        # NOTE: We need to wait for Control Chain to finish initializing.
-        #       Can take some time due to waiting for several device descriptors.
-        #       We load everything that is possible first, then wait for Control Chain at the end if not ready yet.
 
         # Load all addressings possible
         for actuator_uri, addrs in data.items():
             actuator_type = self.get_actuator_type(actuator_uri)
             is_cc = actuator_type == self.ADDRESSING_TYPE_CC
-            if is_cc:
-                has_cc_addrs = True
-                if not cc_initialized:
+            if is_cc and actuator_uri not in self.cc_addressings:
+                if not addrs:
                     continue
+                # The board owns the mapping even before its controller appears.
+                # get_actuator_type also treats unknown URIs as CC.
+                parts = actuator_uri.rsplit(':', 2)
+                if len(parts) != 3 or not parts[0] or not parts[1].isdigit() or not parts[2].isdigit():
+                    continue
+                self.cc_addressings[actuator_uri] = []
 
             is_cv = actuator_type == self.ADDRESSING_TYPE_CV
 
@@ -410,11 +411,6 @@ class Addressings(object):
                     if actuator_type == self.ADDRESSING_TYPE_HMI and not addr.get('tempo'):
                         hmi_widgets.append(addrdata)
 
-                elif is_cc:
-                    # Control Chain is initialized but addressing failed to load (likely due to missing hardware)
-                    # Set this flag so we wait for devices later
-                    retry_cc_addrs = True
-
                 i += 1
 
         # Load HMI, Control Chain and CV addressings
@@ -428,8 +424,9 @@ class Addressings(object):
                     yield gen.Task(self.hmi_load_first, actuator_uri)
                 except Exception as e:
                     logging.exception(e)
-            elif actuator_type == self.ADDRESSING_TYPE_CC and cc_initialized:
-                self.cc_load_all(actuator_uri)
+            elif actuator_type == self.ADDRESSING_TYPE_CC:
+                if actuator_uri in cc_at_start and self.cc_metadata.get(actuator_uri) is cc_at_start[actuator_uri]:
+                    self.cc_load_all(actuator_uri)
             elif actuator_type == self.ADDRESSING_TYPE_CV:
                 self.cv_load_all(actuator_uri)
 
@@ -487,83 +484,15 @@ class Addressings(object):
             except Exception as e:
                 logging.exception(e)
 
-        # Unset retry flag if at least 1 Control Chain device is connected
-        if retry_cc_addrs and len(self.cc_metadata) > 0:
-            retry_cc_addrs = False
-
-        # Check if we need to wait for Control Chain
-        if not first_load or (cc_initialized and not retry_cc_addrs):
-            self._dont_wait_for_cc()
-            return
-
-        if retry_cc_addrs:
-            # Wait for any Control Chain devices to appear, with 10s maximum time-out
-            print("NOTE: Waiting for Control Chain devices to appear")
-            for i in range(10):
-                yield gen.sleep(1)
-                if len(self.cc_metadata) > 0 and self.cchain.initialized:
-                    break
-
-        elif not self.cchain.initialized:
-            # Control Chain was not initialized yet by this point, wait for it
-            # 'wait_initialized' will time-out in 10s if nothing happens
-            print("NOTE: Waiting for Control Chain to initialize")
+        # Keep the initialization barrier for web clients. Late descriptors
+        # deliver their own mappings, without a second pass over the board.
+        if first_load and not self.cchain.initialized:
             try:
                 yield gen.Task(self.cchain.wait_initialized)
             except Exception as e:
                 logging.exception(e)
 
         self._dont_wait_for_cc()
-
-        # Don't bother continuing if there are no Control Chain addressesings
-        if not has_cc_addrs:
-            return
-
-        # Don't bother continuing if there are no Control Chain devices available
-        if len(self.cc_metadata) == 0:
-            print("WARNING: Pedalboard has Control Chain addressings but no devices are available")
-            return
-
-        # reset used actuators, only load for those that succeed
-        used_actuators = []
-
-        # Re-do the same as we did above
-        for actuator_uri, addrs in data.items():
-            if abort_catcher is not None and abort_catcher.get('abort', False):
-                print("WARNING: Abort triggered during addressings.load CC requests, caller:", abort_catcher['caller'])
-                return
-            if self.get_actuator_type(actuator_uri) != self.ADDRESSING_TYPE_CC:
-                continue
-            for addr in addrs:
-                instance   = addr['instance'].replace("/graph/","",1)
-                portsymbol = addr['port']
-
-                try:
-                    instance_id, plugin_uri = instances[instance]
-                except KeyError:
-                    print("ERROR: An instance specified in addressings file is invalid")
-                    continue
-
-                if len(skippedPorts) > 0 and instance+"/"+portsymbol in skippedPorts:
-                    print("NOTE: An incompatible addressing has been skipped, port:", instance, portsymbol)
-                    continue
-
-                try:
-                    curvalue = self._task_get_port_value(instance_id, portsymbol)
-                except KeyError:
-                    continue
-
-                addrdata = self.add(instance_id, plugin_uri, portsymbol, actuator_uri,
-                                    addr['label'], addr['minimum'], addr['maximum'], addr['steps'], curvalue)
-
-                if addrdata is not None:
-                    self._task_store_address_data(instance_id, portsymbol, addrdata)
-
-                    if actuator_uri not in used_actuators:
-                        used_actuators.append(actuator_uri)
-
-        for actuator_uri in used_actuators:
-            self.cc_load_all(actuator_uri)
 
     def save(self, bundlepath, instances):
         addressings = {}
@@ -738,23 +667,8 @@ class Addressings(object):
                 msg_callback("hw_map %s %s %s %f %f %d %s %s %s %s null null 1 0 0" % args)
 
         # Control Chain
-        for uri, addrs in self.cc_addressings.items():
-            feedback = int(self.cc_metadata[uri]['feedback'])
-            for addr in addrs:
-                instance = instances.get(addr['instance_id'], None)
-                if instance is None:
-                    continue
-                args = (instance,
-                        addr['port'],
-                        uri,
-                        addr['minimum'],
-                        addr['maximum'],
-                        addr['steps'],
-                        addr['label'].replace(" ","_"),
-                        feedback,
-                        int(addr.get('coloured', False)),
-                        int(addr.get('momentary', 0)))
-                msg_callback("hw_map %s %s %s %f %f %d %s False null null null null %d %d %d" % args)
+        for uri in self.cc_metadata:
+            self.cc_register_mappings(uri, msg_callback, instances.get)
 
         # MIDI
         for uri, addrs in self.midi_addressings.items():
@@ -1077,7 +991,7 @@ class Addressings(object):
                 addressing_data['addrs_max'] = len(addressings['addrs'])
 
         elif actuator_type == self.ADDRESSING_TYPE_CC:
-            actuator_hw = self.cc_metadata[actuator_uri]['hw_id']
+            actuator_hw = self.cc_get_hw_id(actuator_uri)
 
         self._task_addressing(actuator_type, actuator_hw, addressing_data, rcallback, send_hmi=send_hmi)
 
@@ -1115,11 +1029,16 @@ class Addressings(object):
                         logging.exception(e)
 
             elif actuator_type == Addressings.ADDRESSING_TYPE_CC:
-                actuator_cc = self.cc_metadata[actuator_uri]['hw_id']
+                actuator_cc = self.cc_get_hw_id(actuator_uri)
+                if actuator_cc is None:
+                    continue
                 feedback    = self.cc_metadata[actuator_uri]['feedback']
                 addressings = self.cc_addressings[actuator_uri]
 
                 for addressing in addressings:
+                    if (self.cc_get_hw_id(actuator_uri) is not actuator_cc
+                            or self.cc_addressings.get(actuator_uri) is not addressings):
+                        break
                     if (addressing['instance_id'], addressing['port']) == skippedPort:
                         continue
                     if abort_catcher.get('abort', False):
@@ -1144,7 +1063,10 @@ class Addressings(object):
                         try:
                             yield gen.Task(self._task_unaddressing, self.ADDRESSING_TYPE_CC,
                                            addressing['instance_id'], addressing['port'])
-                            yield gen.Task(self._task_addressing, self.ADDRESSING_TYPE_CC, actuator_cc, addressing)
+                            if (self.cc_get_hw_id(actuator_uri) is actuator_cc
+                                    and self.cc_addressings.get(actuator_uri) is addressings
+                                    and any(item is addressing for item in addressings)):
+                                yield gen.Task(self._task_addressing, self.ADDRESSING_TYPE_CC, actuator_cc, addressing)
                         except Exception as e:
                             logging.exception(e)
 
@@ -1501,15 +1423,46 @@ class Addressings(object):
     # -----------------------------------------------------------------------------------------------------------------
     # Control Chain specific functions
 
+    def cc_get_hw_id(self, uri):
+        # A fresh tuple on every bind also identifies the connection when a
+        # device returns with exactly the same numeric IDs.
+        return self.cc_metadata.get(uri, {}).get('hw_id')
+
+    def cc_register_mappings(self, uri, msg_callback, get_instance):
+        feedback = int(self.cc_metadata[uri]['feedback'])
+        for addr in self.cc_addressings[uri]:
+            instance = get_instance(addr['instance_id'])
+            if instance is None:
+                continue
+            args = (instance,
+                    addr['port'],
+                    uri,
+                    addr['minimum'],
+                    addr['maximum'],
+                    addr['steps'],
+                    addr['label'].replace(" ","_"),
+                    feedback,
+                    int(addr.get('coloured', False)),
+                    int(addr.get('momentary', 0)))
+            msg_callback("hw_map %s %s %s %f %f %d %s False null null null null %d %d %d" % args)
+
     def cc_hardware_added(self, dev_id, dev_uri, label, labelsuffix, version):
         print("cc_hardware_added", dev_id, dev_uri, label, labelsuffix, version)
         self._task_hw_added(dev_uri, label, labelsuffix, version)
+
+    def cc_disconnect_actuator(self, uri):
+        # Drop mod-host's old runtime IDs without editing the pedalboard.
+        for addr in self.cc_addressings[uri]:
+            self._task_unaddressing(self.ADDRESSING_TYPE_CC, addr['instance_id'], addr['port'],
+                                    None, modified=False)
 
     def cc_hardware_removed(self, dev_id, dev_uri, label, version):
         removed_actuators = []
 
         for actuator in self.cc_metadata.values():
-            if actuator['hw_id'][0] == dev_id:
+            # Offline units have no runtime ID. A firmware change still
+            # removes just the affected unit, including its grouped actuators.
+            if actuator['uri'].rsplit(':', 2)[0] == dev_uri:
                 removed_actuators.append(actuator['uri'])
 
         for actuator_uri in removed_actuators:
@@ -1525,30 +1478,48 @@ class Addressings(object):
         print("cc_hardware_connected", label, version)
         self._task_hw_connected(label, version)
 
-    def cc_hardware_disconnected(self, label, version):
+    def cc_hardware_disconnected(self, dev_id, label, version):
         print("cc_hardware_disconnected", label, version)
+        for uri, actuator in self.cc_metadata.items():
+            hw_id = actuator['hw_id']
+            if hw_id is not None and hw_id[0] == dev_id:
+                actuator['hw_id'] = None
+                self.cc_disconnect_actuator(uri)
         self._task_hw_disconnected(label, version)
 
     def cc_actuator_added(self, dev_id, actuator_id, metadata):
         print("cc_actuator_added", metadata['uri'])
         actuator_uri = metadata['uri']
-
-        if actuator_uri in self.cc_metadata:
-            self.cc_metadata[actuator_uri]['hw_id'] = (dev_id, actuator_id)
-            self.cc_load_all(actuator_uri)
-        else:
-            self.cc_metadata[actuator_uri] = metadata.copy()
-            self.cc_metadata[actuator_uri]['hw_id'] = (dev_id, actuator_id)
-            self.cc_addressings[actuator_uri] = []
+        new_actuator = actuator_uri not in self.cc_metadata
+        self.cc_metadata[actuator_uri] = metadata.copy()
+        self.cc_metadata[actuator_uri]['hw_id'] = (dev_id, actuator_id)
+        if new_actuator:
+            self.cc_addressings.setdefault(actuator_uri, [])
             self._task_act_added(metadata)
+        if self.cc_addressings[actuator_uri]:
+            self.cc_load_all(actuator_uri, refresh=True)
 
     @gen.coroutine
-    def cc_load_all(self, actuator_uri):
-        actuator_cc = self.cc_metadata[actuator_uri]['hw_id']
-        addressings = self.cc_addressings[actuator_uri]
+    def cc_load_all(self, actuator_uri, refresh=False):
+        actuator_cc = self.cc_get_hw_id(actuator_uri)
+        if actuator_cc is None:
+            return
 
-        for addressing in addressings:
+        addressings = self.cc_addressings[actuator_uri]
+        for addressing in list(addressings):
+            # A previous request may have yielded across another disconnect,
+            # a pedalboard change or a deliberate unassignment.
+            if (self.cc_get_hw_id(actuator_uri) is not actuator_cc
+                    or self.cc_addressings.get(actuator_uri) is not addressings):
+                break
+            if not any(item is addressing for item in addressings):
+                continue
             try:
+                if refresh:
+                    value = self._task_get_port_value(addressing['instance_id'], addressing['port'])
+                    if addressing['options'] and not addressing['tempo']:
+                        value = get_nearest_valid_scalepoint_value(value, addressing['options'])[1]
+                    addressing['value'] = value
                 yield gen.Task(self._task_addressing, self.ADDRESSING_TYPE_CC, actuator_cc, addressing)
             except Exception as e:
                 logging.exception(e)
