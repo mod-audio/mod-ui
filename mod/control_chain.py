@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import json
+import logging
 import os
 import socket
 from tornado import gen, iostream
@@ -36,7 +37,7 @@ class ControlChainDeviceListener(object):
         self.hw_connected_cb = hw_connected_cb
         self.hw_disconnected_cb = hw_disconnected_cb
         self.act_added_cb   = act_added_cb
-        self.hw_counter     = {}
+        self.feedback_devices = set()
         self.hw_versions    = {}
         self.write_queue    = []
 
@@ -101,23 +102,25 @@ class ControlChainDeviceListener(object):
         print("Control Chain closed")
         self.socket  = None
         self.crashed = True
-        self.hw_counter = {}
         self.write_queue = []
         self.set_initialized()
 
-        # clear hw list
-        hw_versions = self.hw_versions.copy()
-        self.hw_versions = {}
-
-        # notify of disconnect
-        for dev_uri, (dev_id, label, labelsuffix, version) in hw_versions.items():
-            if dev_uri in self.hw_counter:
-                self.hw_versions[dev_uri] = (-1, label, labelsuffix, version)
-                self.hw_disconnected_cb(label+labelsuffix, version)
-            else:
-                self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
+        for dev_uri in list(self.hw_versions):
+            self.disconnect_device(dev_uri)
 
         IOLoop.instance().call_later(2, self.restart_if_crashed)
+
+    def disconnect_device(self, dev_uri):
+        dev_id, label, labelsuffix, version = self.hw_versions[dev_uri]
+        if dev_id == -1:
+            return
+
+        if dev_uri in self.feedback_devices:
+            self.hw_versions[dev_uri] = (-1, label, labelsuffix, version)
+            self.hw_disconnected_cb(dev_id, label+labelsuffix, version)
+        else:
+            del self.hw_versions[dev_uri]
+            self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
 
     def set_initialized(self):
         print("Control Chain initialized")
@@ -153,13 +156,7 @@ class ControlChainDeviceListener(object):
                 else:
                     for dev_uri, (dev_id, label, labelsuffix, version) in self.hw_versions.items():
                         if data_dev_id == dev_id:
-                            if dev_uri in self.hw_counter:
-                                self.hw_counter[dev_uri] -= 1
-                                self.hw_disconnected_cb(label+labelsuffix, version)
-                            else:
-                                self.hw_versions.pop(dev_uri)
-                                self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
-
+                            self.disconnect_device(dev_uri)
                             break
                     else:
                         print("ERROR: Control Chain device removed, but not on current list!? id:", data_dev_id)
@@ -252,55 +249,45 @@ class ControlChainDeviceListener(object):
                 supports_feedback = False
                 supports_chain_id = False
 
+            # Discovery and device_status may announce the same live device.
+            if any(info[0] == dev_id for info in self.hw_versions.values()):
+                callback()
+                return
+
             if supports_chain_id:
-                # use supplied device id
                 dev_unique_id = dev['chain_id']
                 dev_uri += "#%d" % dev_unique_id
-
-                if dev_uri not in self.hw_counter:
-                    self.hw_counter[dev_uri] = 1
-                else:
-                    self.hw_counter[dev_uri] += 1
-
-            elif supports_feedback:
-                # use connected hw counter as id
-                if dev_uri not in self.hw_counter or self.hw_counter[dev_uri] == 0:
-                    dev_unique_id = 1
-                else:
-                    dev_unique_id = self.hw_counter[dev_uri] + 1
-                    dev_uri += "#%d" % dev_unique_id
-
-                self.hw_counter[dev_uri] = dev_unique_id
-
+                if dev_uri in self.hw_versions and self.hw_versions[dev_uri][0] != -1:
+                    logging.warning("Control Chain ID already in use: %s", dev_uri)
+                    callback()
+                    return
             else:
-                # assign an unique id starting from 0
-                dev_unique_id = 0
-                for _dev_uri in self.hw_versions.keys():
-                    if _dev_uri == dev_uri:
-                        dev_unique_id += 1
-
-                if dev_unique_id != 0:
-                    dev_uri += "#%d" % dev_unique_id
+                # Take the first vacant slot, keeping the existing URI scheme.
+                dev_unique_id = 1 if supports_feedback else 0
+                while dev_uri in self.hw_versions and self.hw_versions[dev_uri][0] != -1:
+                    dev_unique_id += 1
+                    dev_uri = "%s#%d" % (dev['uri'], dev_unique_id)
 
             if dev_unique_id != 0:
                 dev_label_suffix = " " + str(dev_unique_id)
             else:
                 dev_label_suffix = ""
 
-            # if device was connected before but changed its firmware, force reconnect
-            if dev_uri in self.hw_versions and self.hw_versions[dev_uri][3] != dev['version']:
-                _dev_id, label, labelsuffix, version = self.hw_versions[dev_uri]
-                self.hw_versions.pop(dev_uri)
-                self.hw_removed_cb(_dev_id, dev_uri, label+labelsuffix, version)
+            if dev_uri in self.hw_versions and (self.hw_versions[dev_uri][3] != dev['version']
+                                                or not supports_feedback):
+                old_id, label, labelsuffix, version = self.hw_versions.pop(dev_uri)
+                self.feedback_devices.discard(dev_uri)
+                self.hw_removed_cb(old_id, dev_uri, label+labelsuffix, version)
 
-                if dev_uri in self.hw_counter and not supports_feedback:
-                    self.hw_counter.pop(dev_uri)
+            reconnect = dev_uri in self.hw_versions
+            self.hw_versions[dev_uri] = (dev_id, dev['label'], dev_label_suffix, dev['version'])
+            if supports_feedback:
+                self.feedback_devices.add(dev_uri)
 
-            if dev_uri in self.hw_versions:
+            if reconnect:
                 self.hw_connected_cb(dev['label'] + dev_label_suffix, dev['version'])
             else:
                 self.hw_added_cb(dev_id, dev_uri, dev['label'], dev_label_suffix, dev['version'])
-                self.hw_versions[dev_uri] = (dev_id, dev['label'], dev_label_suffix, dev['version'])
 
             for actuator in dev['actuators']:
                 modes_int = actuator['supported_modes']
@@ -392,8 +379,8 @@ if __name__ == "__main__":
     def hw_connected_cb(label, version):
         print("hw_connected_cb", label, version)
 
-    def hw_disconnected_cb(label, version):
-        print("hw_disconnected_cb", label, version)
+    def hw_disconnected_cb(dev_id, label, version):
+        print("hw_disconnected_cb", dev_id, label, version)
 
     def act_added_cb(dev_id, actuator_id, metadata):
         print("act_added_cb", dev_id, actuator_id, metadata)
