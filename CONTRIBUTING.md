@@ -110,6 +110,23 @@ The pedalboard writer regenerates the whole file from the running state on every
 terms it does not know are lost. That is by design for the third-party tier and is the reason
 to get a feature adopted. Readers must keep working when any `modpedal#` term is absent.
 
+## Webserver rules
+
+mod-ui runs as root on the device and has no login. Each rule comes from a bug that shipped or nearly did.
+
+- **No shell.** Never build a command line from a value: no `os.system`, `getoutput` or `shell=True`. Pass a list of
+  arguments to `subprocess`, or do it in Python. A pedalboard title in a `sed` command let any web page run commands
+  on the device (releases 1.13 to 1.14).
+- **Other websites are refused.** A page open in the user's browser can send requests to the device. Handlers extend
+  `JsonRequestHandler`, which refuses them (`mod/request_origin.py`). A handler with its own `prepare()` calls the one
+  of `JsonRequestHandler` first. Open `site_allowed` or `direct_allowed` only for a site or an address that needs it.
+- **A file name or path in a request is untrusted.** Keep only its base name, or check that it stays in its folder.
+- **Look at the release branches before removing something "unused".** `hotfix-*` and `plugin-store` have code that
+  `master` does not (the licences, for one): `git grep <name> origin/plugin-store origin/hotfix-<version>`.
+
+`test/test_code_rules.py` and `test/test_request_origin.py` check the parts a test can check. The second one needs
+tornado and a built `utils/libmod_utils.so`, and skips its webserver tests without them.
+
 ## Tests
 
 Frontend tests live in `test/js/` and run under Node's built-in test runner against the real
