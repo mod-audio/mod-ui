@@ -2884,6 +2884,9 @@ class Host(object):
     def has_plugins_loaded(self):
         return len(self.plugins) > 1
 
+    def has_any_plugin_loaded(self, uris):
+        return any(plugin['uri'] in uris for plugin in self.plugins.values())
+
     # Re-instantiate the running pedalboard, keeping its identity (name, path, bank, modified flag) and every
     # unsaved change: the current state is written to a temporary bundle, the host is reset and the bundle loaded.
     # Used after a JACK buffer size change, where mod-host only tells plugins with an LV2 options interface about

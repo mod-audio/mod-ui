@@ -853,8 +853,12 @@ class EffectRefresh(JsonRequestHandler):
         lv2_init()
 
         # Reload pedalboard if licenses affect any running plugin
-        affected_uris = get_new_licenses_and_flush()
-        SESSION.host.reload_pedalboard(affected_uris)
+        affected_uris = [uri.decode("utf-8") for uri in get_new_licenses_and_flush()]
+        if SESSION.host.has_any_plugin_loaded(affected_uris):
+            def reloaded(ok):
+                if not ok:
+                    logging.error("[webserver] pedalboard reload after installing licenses failed")
+            IOLoop.instance().add_callback(SESSION.reload_current_pedalboard, reloaded)
 
         self.write(True)
 
