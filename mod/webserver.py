@@ -35,6 +35,7 @@ except ImportError:
 
 from mod import hostinfo
 from mod.profile import Profile
+from mod.request_origin import is_local_sdk, is_mod_site, is_request_allowed
 from mod.settings import (DESKTOP, LOG, DEV_API,
                           HTML_DIR, DOWNLOAD_TMP_DIR, DEVICE_KEY, DEVICE_WEBSERVER_PORT,
                           CLOUD_HTTP_ADDRESS, PLUGINS_HTTP_ADDRESS, PEDALBOARDS_HTTP_ADDRESS, CONTROLCHAIN_HTTP_ADDRESS,
@@ -256,6 +257,20 @@ class TimelessStaticFileHandler(web.StaticFileHandler):
         return None
 
 class JsonRequestHandler(TimelessRequestHandler):
+    # Which requests from a browser are accepted, see mod/request_origin.py.
+    # A subclass with its own prepare() must call this one first.
+    direct_allowed = False
+
+    @staticmethod
+    def site_allowed(url):
+        return False
+
+    def prepare(self):
+        request = self.request
+        if not is_request_allowed(request.headers, request.host, self.site_allowed, self.direct_allowed):
+            logging.warning("refused %s %s from another website", request.method, request.path)
+            raise web.HTTPError(403, "Request from another website")
+
     def write(self, data):
         # FIXME: something is sending strings out, need to investigate what later..
         # it's likely something using write(json.dumps(...))
@@ -294,19 +309,13 @@ class CachedJsonRequestHandler(JsonRequestHandler):
         self.set_header("Expires", "Mon, 31 Dec 2035 12:00:00 gmt")
 
 class RemoteRequestHandler(JsonRequestHandler):
+    site_allowed = staticmethod(is_mod_site)
+
     def set_default_headers(self):
-        if 'Origin' not in self.request.headers.keys():
-            return
-        origin = self.request.headers['Origin']
-        match  = re.match(r'^(\w+)://([^/]*)/?', origin)
-        if match is None:
-            return
-        protocol, domain = match.groups()
-        if protocol not in ("http", "https"):
-            return
-        if domain not in ("mod.audio", "moddevices.com") and not domain.endswith(".mod.audio") and not domain.endswith(".moddevices.com"):
-            return
-        self.set_header("Access-Control-Allow-Origin", origin)
+        JsonRequestHandler.set_default_headers(self)
+        origin = self.request.headers.get('Origin')
+        if origin and self.site_allowed(origin):
+            self.set_header("Access-Control-Allow-Origin", origin)
 
 class SimpleFileReceiver(JsonRequestHandler):
     @property
@@ -352,6 +361,7 @@ class MultiPartFileReceiver(JsonRequestHandler):
         ]
 
     def prepare(self):
+        JsonRequestHandler.prepare(self)
         self.basename = "/tmp/" + str(uuid4())
         if not os.path.exists(self.destination_dir):
             os.mkdir(self.destination_dir)
@@ -387,6 +397,8 @@ class MultiPartFileReceiver(JsonRequestHandler):
         """to be overriden"""
 
 class SystemInfo(JsonRequestHandler):
+    direct_allowed = True
+
     def get(self):
         hwdesc = get_hardware_descriptor()
         # os.uname() does not exist on Windows
@@ -794,6 +806,7 @@ class EffectInstaller(SimpleFileReceiver):
 
 class EffectBulk(JsonRequestHandler):
     def prepare(self):
+        JsonRequestHandler.prepare(self)
         if "application/json" in self.request.headers.get("Content-Type"):
             self.uris = json.loads(self.request.body.decode("utf-8", errors="ignore"))
         else:
@@ -811,6 +824,8 @@ class EffectBulk(JsonRequestHandler):
         self.write(result)
 
 class EffectList(JsonRequestHandler):
+    direct_allowed = True
+
     def get(self):
         data = get_all_plugins()
         self.write(data)
@@ -838,13 +853,24 @@ class EffectRefresh(JsonRequestHandler):
         lv2_init()
 
         # Reload pedalboard if licenses affect any running plugin
-        affected_uris = get_new_licenses_and_flush()
-        SESSION.host.reload_pedalboard(affected_uris)
+        affected_uris = [uri.decode("utf-8") for uri in get_new_licenses_and_flush()]
+        if SESSION.host.has_any_plugin_loaded(affected_uris):
+            def reloaded(ok):
+                if not ok:
+                    logging.error("[webserver] pedalboard reload after installing licenses failed")
+            IOLoop.instance().add_callback(SESSION.reload_current_pedalboard, reloaded)
 
         self.write(True)
 
 class EffectT3KSelect(JsonRequestHandler):
     """This is the select callback handler from tone3k integration"""
+    # the browser is sent here by the Tone3000 site
+    direct_allowed = True
+
+    @staticmethod
+    def site_allowed(url):
+        return True
+
     def get(self, instance):
         code = self.get_query_argument('code', default=None)
         state = self.get_query_argument('state', default=None)
@@ -865,23 +891,21 @@ class EffectT3KSelect(JsonRequestHandler):
         self.write('')
 
 class SDKEffectInstaller(EffectInstaller):
+    @staticmethod
+    def site_allowed(url):
+        return is_local_sdk(url) or is_mod_site(url)
+
     def set_default_headers(self):
-        if 'Origin' not in self.request.headers.keys():
-            return
-        origin = self.request.headers['Origin']
-        match  = re.match(r'^(\w+)://([^/]*)/?', origin)
-        if match is None:
-            return
-        protocol, domain = match.groups()
-        if protocol != "http" and not domain.endswith(":9000") and not domain.endswith(".mod.audio"):
-            return
-        self.set_header("Access-Control-Allow-Origin", origin)
+        JsonRequestHandler.set_default_headers(self)
+        origin = self.request.headers.get('Origin')
+        if origin and self.site_allowed(origin):
+            self.set_header("Access-Control-Allow-Origin", origin)
 
     @web.asynchronous
     @gen.engine
     def post(self):
         upload   = self.request.files['package'][0]
-        filename = os.path.join(DOWNLOAD_TMP_DIR, upload['filename'])
+        filename = os.path.join(DOWNLOAD_TMP_DIR, os.path.basename(upload['filename']) or str(uuid4()))
 
         with open(filename, 'wb') as fh:
             fh.write(b64decode(upload['body']))
@@ -894,17 +918,15 @@ class SDKEffectInstaller(EffectInstaller):
         self.write(resp)
 
 class SDKEffectUpdater(JsonRequestHandler):
+    @staticmethod
+    def site_allowed(url):
+        return is_local_sdk(url) or is_mod_site(url)
+
     def set_default_headers(self):
-        if 'Origin' not in self.request.headers.keys():
-            return
-        origin = self.request.headers['Origin']
-        match  = re.match(r'^(\w+)://([^/]*)/?', origin)
-        if match is None:
-            return
-        protocol, domain = match.groups()
-        if protocol != "http" and not domain.endswith(":9000") and not domain.endswith(".mod.audio"):
-            return
-        self.set_header("Access-Control-Allow-Origin", origin)
+        JsonRequestHandler.set_default_headers(self)
+        origin = self.request.headers.get('Origin')
+        if origin and self.site_allowed(origin):
+            self.set_header("Access-Control-Allow-Origin", origin)
 
     def post(self):
         bundle = self.get_argument("bundle")
@@ -1471,6 +1493,8 @@ class PackageUninstall(JsonRequestHandler):
         self.write(resp)
 
 class PedalboardList(JsonRequestHandler):
+    direct_allowed = True
+
     def get(self):
         allpedals = get_all_pedalboards(kPedalboardInfoBoth)
         # FIXME deal with this on C++ side
@@ -1758,6 +1782,22 @@ class PedalboardFileLoad(JsonRequestHandler):
             return
         self.write({'ok': True, 'title': title})
 
+def rename_pedalboard_bundle(bundlepath, title, newtitle):
+    # same escaping as save_state_mainfile in host.py
+    old, new = ('doap:name "%s"' % t.replace('"','\\"') for t in (title, newtitle))
+    if old == new:
+        return
+    for name in os.listdir(bundlepath):
+        if not name.endswith(".ttl"):
+            continue
+        path = os.path.join(bundlepath, name)
+        with open(path, 'r', encoding="utf-8", errors="surrogateescape", newline="") as fh:
+            data = fh.read()
+        if old not in data:
+            continue
+        with open(path, 'w', encoding="utf-8", errors="surrogateescape", newline="") as fh:
+            fh.write(data.replace(old, new))
+
 class PedalboardFactoryCopy(JsonRequestHandler):
     def get(self):
         bundlepath = os.path.abspath(self.get_argument('bundlepath'))
@@ -1777,8 +1817,7 @@ class PedalboardFactoryCopy(JsonRequestHandler):
 
         shutil.copytree(bundlepath, newbundlepath)
 
-        # this is surely not the best way to do this, but it is the fastest
-        os.system('sed -i -e \'s/doap:name "%s"/doap:name "%s"/\' %s/*.ttl' % (title, newtitle, newbundlepath))
+        rename_pedalboard_bundle(newbundlepath, title, newtitle)
 
         reset_get_all_pedalboards_cache_with_refresh(kPedalboardInfoUserOnly)
 
@@ -2260,6 +2299,8 @@ class BulkTemplateLoader(TimelessRequestHandler):
         self.set_header("Expires", "Mon, 31 Dec 2035 12:00:00 gmt")
 
 class Ping(JsonRequestHandler):
+    direct_allowed = True
+
     @web.asynchronous
     @gen.engine
     def get(self):
@@ -2286,6 +2327,8 @@ class Ping(JsonRequestHandler):
         self.write(resp)
 
 class Hello(RemoteRequestHandler):
+    direct_allowed = True
+
     def get(self):
         resp = {
           'online' : len(SESSION.websockets) > 0,
@@ -2763,6 +2806,7 @@ class FilesList(JsonRequestHandler):
             return (None, ())
 
     def prepare(self):
+        JsonRequestHandler.prepare(self)
         filetypes = self.get_argument('types', None)
         if filetypes is None:
             raise web.HTTPError(501, "Missing types")
